@@ -1,19 +1,26 @@
-"""分组状态机 + 全局字节预算 + 模板迟到补计。
+"""分组状态机 + 全局字节预算 + 模板迟到补计 (支持一报多集合)。
 
 关键语义:
   * 分组键 = (源 IP, 源端口, 观察域 ID, 模板号); 同组模板固定。
-  * 缺模板: 数据报进入待确认 (pending), 不产生出口计数, 查询显式区分
-    "待确认" 与 "出口无流量"。
+  * 整报解析: 一份报文先完整解析所有集合, 任一集合畸形则整报不入账
+    (malformed_datagrams 计数后丢弃, 不产生任何模板/数据/暂存副作用)。
+  * 整报去重: 按整份 UDP 净荷 SHA-256, 在同一 (源 IP, 源端口) 范围内去重;
+    重复报文不累加任何集合, 仅给其涉及的分组记 duplicate_datagrams。
+  * 同报模板先注册: 同一份报文里模板集合先生效, 随后的数据集合若模板已知
+    则直接计入; 模板仍缺的数据集合单独进入待确认。
+  * 缺模板: 数据**集合**进入待确认存储, 按集合在线长度 (集合头+正文) 受
+    全局字节预算约束; 同报内已有模板的集合照常计入 /groups/query 出口字节。
   * 模板到达: 组锁内串行补计, 按出接口累加 octetDeltaCount; 补计期间
     同组查询只能看到补计前或补计后的完整快照, 其他组的收发不受影响。
-  * 原样重发: 按整份 UDP 净荷哈希去重, 不重复累加。
-  * 全局预算: 待确认正文 (内存/临时盘) 与补计暂算结果统一计入字节上限,
-    超限只丢当份报文并标记本组统计不完整。
+  * 原样重发: 按整份 UDP 净荷哈希去重, 不重复累加 (出口字节只计一次)。
+  * 全局预算: 待确认集合正文 (内存/临时盘) 与补计暂算结果统一计入字节上限,
+    超限只丢当份集合并标记本组统计不完整。
 """
 
 from __future__ import annotations
 import asyncio
 import hashlib
+import struct
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -126,7 +133,6 @@ class GroupState:
     template_variant: str | None = None
     template: ipfix.Template | None = None
     pending: list[PendingEntry] = field(default_factory=list)
-    seen_hashes: set[str] = field(default_factory=set)
     egress_bytes: dict[int, int] = field(default_factory=dict)
     over_limit_drops: int = 0
     incomplete: bool = False
@@ -172,6 +178,9 @@ class IpfixManager:
         self._group_locks: dict[str, asyncio.Lock] = {}
         self._order = 0
         self.malformed_datagrams = 0
+        # 整报去重: (源 IP, 源端口) -> 已入账报文净荷哈希集合
+        self._seen_datagrams: dict[tuple[str, int], set[str]] = {}
+        self._seen_lock = asyncio.Lock()
 
     @staticmethod
     def group_key(
@@ -207,111 +216,242 @@ class IpfixManager:
     # ------------------------------------------------------------------ #
 
     async def handle_datagram(self, data: bytes, src_ip: str, src_port: int) -> dict:
+        # 1) 整报解析: 任一集合畸形 -> 整报不入账
         try:
             msg = ipfix.parse_message(data)
         except ipfix.IpfixError:
             self.malformed_datagrams += 1
             return {"accepted": False, "reason": "malformed"}
 
-        group = self._get_or_create(
-            src_ip, src_port, msg.observation_domain_id, msg.template_id
-        )
         payload_hash = hashlib.sha256(data).hexdigest()
-        async with self._lock_for(group.key):
-            group.total_datagrams += 1
-            group.updated_at = time.time()
+        source = (src_ip, src_port)
 
-            if payload_hash in group.seen_hashes:
-                group.duplicate_datagrams += 1
-                return {
-                    "accepted": True,
-                    "duplicate": True,
-                    "group_key": group.key,
-                    "status": group.status,
-                }
-
-            if msg.kind == "template":
-                result = await self._handle_template(group, msg, data)
-            else:
-                result = await self._handle_data(group, msg, data, payload_hash)
-            group.seen_hashes.add(payload_hash)
-            return result
-
-    async def _handle_template(
-        self, group: GroupState, msg: ipfix.ParsedMessage, raw: bytes
-    ) -> dict:
-        assert msg.template is not None
-        if group.template is not None and group.template_variant != msg.template.variant:
-            # 同组模板固定: 变体冲突视为畸形, 不替换原模板
+        # 2) 语义预检 (无副作用, 不创建分组): 模板变体冲突/同报同模板号冲突
+        try:
+            self._pre_validate(msg, src_ip, src_port)
+        except ipfix.IpfixError:
             self.malformed_datagrams += 1
-            return {"accepted": False, "reason": "template_conflict", "group_key": group.key}
+            return {"accepted": False, "reason": "malformed"}
 
-        first_arrival = group.template is None
-        if first_arrival:
-            group.template = msg.template
-            group.template_variant = msg.template.variant
-            group.status = ACTIVE_STATUS
-        group.template_datagrams += 1
+        # 3) 整报级去重 (同源同净荷): 不解析入账, 仅给涉及分组记重复
+        async with self._seen_lock:
+            seen = self._seen_datagrams.setdefault(source, set())
+            is_duplicate = payload_hash in seen
 
-        if first_arrival and group.pending:
-            await self._backfill(group)
-        return {
-            "accepted": True,
-            "duplicate": False,
-            "group_key": group.key,
-            "status": group.status,
-            "backfilled": first_arrival and bool(group.pending) or False,
-        }
+        # 预解析涉及的全部分组 (预检通过后才允许创建)
+        refs = self._resolve_refs(msg, src_ip, src_port)
+        group_keys = sorted({g.key for g, _set in refs})
 
-    async def _handle_data(
-        self,
-        group: GroupState,
-        msg: ipfix.ParsedMessage,
-        raw: bytes,
-        payload_hash: str,
-    ) -> dict:
-        group.data_datagrams += 1
-
-        if group.template is None:
-            # 模板缺失: 正文进入待确认存储, 受全局字节预算约束
-            if not await self.budget.try_allocate(len(raw)):
-                group.over_limit_drops += 1
-                group.incomplete = True
-                return {
-                    "accepted": False,
-                    "reason": "over_limit_dropped",
-                    "group_key": group.key,
-                    "status": group.status,
-                }
-            stored = self.store.put(group.key, raw)
-            await self.budget.reclassify(len(raw), stored.on_disk)
-            self._order += 1
-            group.pending.append(
-                PendingEntry(stored=stored, payload_hash=payload_hash, order=self._order)
-            )
-            group.pending_bytes += stored.size
+        if is_duplicate:
+            async with self._locked_groups(group_keys):
+                self._count_duplicate(refs)
             return {
                 "accepted": True,
-                "duplicate": False,
-                "group_key": group.key,
-                "status": group.status,
-                "pending": True,
-                "stored_on_disk": stored.on_disk,
+                "duplicate": True,
+                "group_keys": group_keys,
             }
 
-        # 模板已在: 立即按出接口计入, 不占待确认预算
-        payload = ipfix.set_payload_of(raw)
-        records = ipfix.parse_records(payload, group.template)
-        for rec in records:
-            group.egress_bytes[rec.egress] = (
-                group.egress_bytes.get(rec.egress, 0) + rec.octets
+        # 4) 按固定顺序持有所涉及分组的组锁, 保证原子入账与无死锁
+        async with self._locked_groups(group_keys):
+            # 双检: 等锁期间可能有相同报文先入账
+            async with self._seen_lock:
+                if payload_hash in self._seen_datagrams.setdefault(source, set()):
+                    self._count_duplicate(refs)
+                    return {
+                        "accepted": True,
+                        "duplicate": True,
+                        "group_keys": group_keys,
+                    }
+
+            result = await self._apply(msg, data, refs)
+            async with self._seen_lock:
+                self._seen_datagrams.setdefault(source, set()).add(payload_hash)
+            return result
+
+    @asynccontextmanager
+    async def _locked_groups(self, keys: list[str]):
+        """按固定 (已排序) 键序获取多个组锁, 避免多组事务死锁。"""
+
+        locks = [self._lock_for(k) for k in keys]
+        acquired: list[asyncio.Lock] = []
+        try:
+            for lock in locks:
+                await lock.acquire()
+                acquired.append(lock)
+            yield
+        finally:
+            for lock in reversed(acquired):
+                lock.release()
+
+    def _resolve_refs(self, msg: ipfix.ParsedMessage, src_ip: str, src_port: int):
+        """返回 [(GroupState, ParsedSet), ...], 集合顺序与报文一致。"""
+
+        refs = []
+        for parsed_set in msg.sets:
+            if parsed_set.kind == "template":
+                assert parsed_set.template is not None
+                tid = parsed_set.template.template_id
+            else:
+                tid = parsed_set.set_id
+            group = self._get_or_create(
+                src_ip, src_port, msg.observation_domain_id, tid
             )
-        return {
+            refs.append((group, parsed_set))
+        return refs
+
+    @staticmethod
+    def _count_duplicate(refs: list[tuple[GroupState, ipfix.ParsedSet]]) -> None:
+        """整报判重的计数口径:
+
+        * ``duplicate_datagrams`` 按组去重 —— 一份报文在同一组上至多记 1 次,
+          即使该报文在这一组里含多个集合;
+        * ``total_datagrams`` 按集合数累计, 与正常入账路径保持一致。
+        """
+
+        now = time.time()
+        seen_keys: set[str] = set()
+        for group, _set in refs:
+            group.total_datagrams += 1
+            group.updated_at = now
+            if group.key not in seen_keys:
+                group.duplicate_datagrams += 1
+                seen_keys.add(group.key)
+
+    def _pre_validate(self, msg: ipfix.ParsedMessage, src_ip: str, src_port: int) -> None:
+        """无副作用语义校验: 同报内模板号唯一且变体一致, 且不与既有模板冲突。
+
+        只读取已存在的分组状态, 绝不创建分组 (畸形报文不得留下任何痕迹)。
+        """
+
+        incoming: dict[int, str] = {}
+        for parsed_set in msg.sets:
+            if parsed_set.kind != "template":
+                continue
+            assert parsed_set.template is not None
+            tid = parsed_set.template.template_id
+            variant = parsed_set.template.variant
+            if tid in incoming and incoming[tid] != variant:
+                raise ipfix.IpfixError(f"同份报文内模板 {tid} 变体冲突")
+            incoming.setdefault(tid, variant)
+
+        for tid, variant in incoming.items():
+            key = self.group_key(
+                src_ip, src_port, msg.observation_domain_id, tid
+            )
+            group = self.groups.get(key)
+            if group is not None and (
+                group.template is not None and group.template_variant != variant
+            ):
+                raise ipfix.IpfixError(
+                    f"组 {group.key} 模板变体冲突: 已有 {group.template_variant}, 新到 {variant}"
+                )
+
+    async def _apply(
+        self,
+        msg: ipfix.ParsedMessage,
+        raw: bytes,
+        refs: list[tuple[GroupState, ipfix.ParsedSet]],
+    ) -> dict:
+        """在已持有全部相关组锁的前提下入账。"""
+
+        # 4a) 模板集合先生效 (同报数据集合即可见到模板)
+        backfill_groups: list[GroupState] = []
+        for group, parsed_set in refs:
+            if parsed_set.kind != "template":
+                continue
+            assert parsed_set.template is not None
+            first_arrival = group.template is None
+            if first_arrival:
+                group.template = parsed_set.template
+                group.template_variant = parsed_set.template.variant
+                group.status = ACTIVE_STATUS
+            group.template_datagrams += 1
+            group.total_datagrams += 1
+            group.updated_at = time.time()
+            if first_arrival and group.pending:
+                backfill_groups.append(group)
+
+        # 4b) 数据集合: 模板已知直接计入; 缺模板则按集合暂存
+        applied: list[dict] = []
+        for group, parsed_set in refs:
+            if parsed_set.kind != "data":
+                continue
+            group.data_datagrams += 1
+            group.total_datagrams += 1
+            group.updated_at = time.time()
+            if group.template is None:
+                applied.append(await self._stage_set(group, raw, parsed_set))
+            else:
+                payload = ipfix.set_payload_bytes(raw, parsed_set)
+                records = ipfix.parse_records(payload, group.template)
+                for rec in records:
+                    group.egress_bytes[rec.egress] = (
+                        group.egress_bytes.get(rec.egress, 0) + rec.octets
+                    )
+                applied.append(
+                    {
+                        "group_key": group.key,
+                        "template_id": group.template_id,
+                        "status": group.status,
+                        "records": len(records),
+                    }
+                )
+
+        # 4c) 新到模板触发本组补计 (锁内, 暂算为同步快路径)
+        for group in backfill_groups:
+            await self._backfill(group)
+
+        response = {
             "accepted": True,
             "duplicate": False,
+            "set_count": len(msg.sets),
+            "sets": applied,
+            "group_keys": sorted({g.key for g, _ in refs}),
+        }
+        # 单数据集合报文: 扁平化首集合结果, 兼容早期单集合调用方
+        if len(msg.sets) == 1 and msg.sets[0].kind == "data":
+            response.update(applied[0])
+        return response
+
+    async def _stage_set(
+        self,
+        group: GroupState,
+        raw: bytes,
+        parsed_set: ipfix.ParsedSet,
+    ) -> dict:
+        """缺模板的数据集合单独暂存, 按集合在线长度占用全局预算。"""
+
+        set_bytes = ipfix.set_bytes_of(raw, parsed_set)
+        charge = len(set_bytes)
+        if not await self.budget.try_allocate(charge):
+            # 超限只丢当前集合, 标记本组不完整; 同报其他集合不受影响
+            group.over_limit_drops += 1
+            group.incomplete = True
+            return {
+                "accepted": False,
+                "reason": "over_limit_dropped",
+                "group_key": group.key,
+                "template_id": group.template_id,
+                "status": group.status,
+            }
+        stored = self.store.put(group.key, set_bytes)
+        await self.budget.reclassify(charge, stored.on_disk)
+        self._order += 1
+        group.pending.append(
+            PendingEntry(
+                stored=stored,
+                payload_hash=hashlib.sha256(set_bytes).hexdigest(),
+                order=self._order,
+            )
+        )
+        group.pending_bytes += stored.size
+        return {
+            "accepted": True,
+            "pending": True,
+            "stored_on_disk": stored.on_disk,
             "group_key": group.key,
+            "template_id": group.template_id,
             "status": group.status,
-            "records": len(records),
         }
 
     # ------------------------------------------------------------------ #
@@ -319,15 +459,15 @@ class IpfixManager:
     # ------------------------------------------------------------------ #
 
     async def _backfill(self, group: GroupState) -> None:
-        """组锁内执行: 逐份读取原报文, 按出接口补齐字节数。
+        """组锁内执行: 逐份读取暂存集合, 按出接口补齐字节数。
 
-        原子性: 补计期间先在局部暂算, 全部报文处理完后一次性提交
+        原子性: 补计期间先在局部暂算, 全部集合处理完后一次性提交
         egress_bytes 并清空 pending, 同组查询只能看到补计前或补计后的
         完整快照。
 
-        暂算记账口径: 每份报文解析出 N 条工作记录占 16N 字节;
+        暂算记账口径: 每份集合解析出 N 条工作记录占 16N 字节;
         每个此前不存在的出口计数槽占 32 字节。任一暂算分配超限,
-        只丢当份报文并置本组 incomplete, 其余报文继续补计。
+        只丢当份集合并置本组 incomplete, 其余集合继续补计。
         """
 
         assert group.template is not None
@@ -337,12 +477,14 @@ class IpfixManager:
 
         # 持有全局预算锁完成整个补计: 暂算的申请/释放全部为同步操作,
         # 组锁 + 预算锁均不中途让出, 同组查询只能看到补计前/后的完整快照;
-        # 其他组只是暂时无法申请预算, 已缓存报文的读取/查询不受影响。
+        # 其他组只是暂时无法申请预算, 已缓存集合的读取/查询不受影响。
         async with self.budget.locked():
             for entry in entries:
-                raw = entry.stored.read()
-                group.backfill_read_bytes += len(raw)
-                payload = ipfix.set_payload_of(raw)
+                set_bytes = entry.stored.read()
+                group.backfill_read_bytes += len(set_bytes)
+                # 暂存的是完整集合字节 (含 4B 集合头), 取正文解析
+                _set_id, _set_len = struct.unpack_from("!HH", set_bytes, 0)
+                payload = set_bytes[ipfix.SET_HEADER_LEN:]
                 record_count = len(payload) // ipfix.RECORD_LEN
                 try:
                     async with self.budget.intermediate_scope(
@@ -420,5 +562,6 @@ class IpfixManager:
         self._group_locks.clear()
         self._order = 0
         self.malformed_datagrams = 0
+        self._seen_datagrams.clear()
         async with self.budget.locked():
             self.budget.reset_counters()

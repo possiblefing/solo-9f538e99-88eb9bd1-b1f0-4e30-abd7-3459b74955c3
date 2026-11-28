@@ -132,7 +132,8 @@ async def test_scenario_data_first_then_template(harness):
 
 async def test_over_limit_scenario_via_http(harness):
     client, manager, _sender = harness
-    await client.post("/admin/limit", json={"limit_bytes": 32})
+    # 单记录数据集合按集合口径暂存占 20 字节 (4 集合头 + 16 记录)
+    await client.post("/admin/limit", json={"limit_bytes": 16})
 
     resp = await client.post(
         "/samples/data",
@@ -140,13 +141,13 @@ async def test_over_limit_scenario_via_http(harness):
               "variant": "A", "count": 1, "octets": 10},
     )
     result = resp.json()
-    # 36 字节报文超过 32 字节预算 -> 当份丢弃
+    # 20 字节集合超过 16 字节预算 -> 当份丢弃
     assert result["group"]["over_limit_drops"] == 1
     assert result["group"]["incomplete"] is True
 
     resp = await client.get("/status")
     budget = resp.json()["global_budget"]
-    assert budget["limit_bytes"] == 32
+    assert budget["limit_bytes"] == 16
     assert budget["peak_bytes"] == 0  # 分配失败不抬高占用
 
     await client.post("/admin/reset")

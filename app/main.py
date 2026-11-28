@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from contextlib import asynccontextmanager
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from . import ipfix
+from . import ipfix, planner
 from .manager import IpfixManager
+from .planner import MTU_MAX, MTU_MIN, NoSolution, plan_min_mtu
 from .receiver import start_udp_receiver
 from .sender import SampleSender
 from .storage import BodyStore, default_spill_dir
@@ -72,6 +74,30 @@ class LimitRequest(BaseModel):
     limit_bytes: int = Field(ge=0)
 
 
+class BatchGroup(BaseModel):
+    template_id: int = Field(ge=256, le=65535, description="各组必须互不相同")
+    variant: Variant
+    record_count: int = Field(ge=1, le=20000)
+
+
+class MtuPlanRequest(BaseModel):
+    groups: list[BatchGroup] = Field(min_length=1, max_length=12)
+    max_datagrams: int = Field(ge=1, le=12, description="包数上限")
+    # 仅用于换算说明, 不参与最小 MTU 求解
+    observation_domain_id: int = Field(default=1, ge=0)
+
+
+class MtuSendRequest(MtuPlanRequest):
+    current_mtu: int = Field(
+        default=1500, ge=MTU_MIN, le=MTU_MAX, description="当前 IPv4 路径 MTU"
+    )
+    src_ip: str = "127.0.0.1"
+    src_port: int = Field(ge=1, le=65535)
+    ingress: int = Field(default=1, ge=0, le=0xFFFFFFFF)
+    egress: int = Field(default=2, ge=0, le=0xFFFFFFFF)
+    octets: int = Field(default=1000, ge=0, le=0xFFFFFFFFFFFFFFFF)
+
+
 # --------------------------------------------------------------------------- #
 # 应用装配
 # --------------------------------------------------------------------------- #
@@ -115,12 +141,13 @@ def create_app(
             sender.close()
 
     app = FastAPI(
-        title="IPFIX 模板迟到排障 API",
+        title="IPFIX 模板迟到排障 / 最小 MTU 规划 API",
         description=(
-            "本地样例端经 UDP 发送 IPFIX v10 报文 (每报一个集合), "
-            "演示模板迟到时的待确认/补计、原样重发去重、全局字节预算超限丢弃。"
+            "本地样例端经 UDP 发送 IPFIX v10 报文 (支持一报多集合), "
+            "演示模板迟到时的待确认/补计、整报去重、全局字节预算超限丢弃, "
+            "以及在包数上限内用二分搜索+精确装箱求最小 IPv4 路径 MTU 并按装法整批发送。"
         ),
-        version="1.0.0",
+        version="2.0.0",
         lifespan=lifespan,
     )
 
@@ -234,6 +261,131 @@ def create_app(
     @app.get("/samples/sent", tags=["样例发包"])
     def list_sent() -> dict:
         return {"count": len(sender.sent), "sent": sender.sent}
+
+    # ------------------------------------------------------------------ #
+    # MTU 规划与整批发送
+    # ------------------------------------------------------------------ #
+
+    def _group_tuples(body: MtuPlanRequest) -> list[tuple[int, str, int]]:
+        return [(g.template_id, g.variant, g.record_count) for g in body.groups]
+
+    def _plan_payload(plan: planner.MtuPlan) -> dict:
+        return {
+            "required_mtu": plan.required_mtu,
+            "mtu_range": [MTU_MIN, MTU_MAX],
+            "head_overhead": planner.HEAD_OVERHEAD,
+            "max_datagrams": plan.max_datagrams,
+            "datagram_count": plan.datagram_count,
+            "binary_search_probes": plan.probes,
+            "groups": [
+                {
+                    "template_id": g.template_id,
+                    "variant": g.variant,
+                    "record_count": g.record_count,
+                    "set_len": g.set_len,
+                }
+                for g in plan.groups
+            ],
+            "datagrams": [
+                {
+                    "index": d.index,
+                    "template_ids": list(d.template_ids),
+                    "set_indices": list(d.set_indices),
+                    "ipfix_len": d.udp_payload_len,
+                    "ip_total_len": d.ip_total_len,
+                }
+                for d in plan.datagrams
+            ],
+        }
+
+    @app.post("/mtu/plan", tags=["MTU 规划与整批发送"])
+    def plan_mtu(body: MtuPlanRequest) -> dict:
+        """纯计算: 二分搜索求最小可行 IPv4 路径 MTU, 不发包、不逐字节枚举。"""
+
+        try:
+            plan = plan_min_mtu(_group_tuples(body), body.max_datagrams)
+        except NoSolution as exc:
+            raise HTTPException(status_code=422, detail=f"无解: {exc}") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"solvable": True, **_plan_payload(plan)}
+
+    @app.post("/mtu/send-batch", tags=["MTU 规划与整批发送"])
+    async def send_batch(body: MtuSendRequest) -> dict:
+        """先求最小 MTU, 再按当前 MTU 决定: 够用则实发, 不足/超上限则不发。"""
+
+        try:
+            plan = plan_min_mtu(_group_tuples(body), body.max_datagrams)
+        except NoSolution as exc:
+            # 超出 IPv4 上限: 报无解, 不发包
+            return {
+                "action": "no_solution",
+                "sent": False,
+                "detail": str(exc),
+                "groups": [g.model_dump() for g in body.groups],
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        plan_view = _plan_payload(plan)
+        if plan.required_mtu > body.current_mtu:
+            # MTU 不足: 只返回所需值, 不发包
+            return {
+                "action": "mtu_insufficient",
+                "sent": False,
+                "current_mtu": body.current_mtu,
+                **plan_view,
+            }
+
+        # 当前 MTU 够用: 按求得的装法经本地样例端实发
+        def record_factory(spec: planner.GroupSpec):
+            return [
+                ipfix.DataRecord(body.ingress, body.egress, body.octets)
+            ] * spec.record_count
+
+        datagrams = planner.encode_batch_datagrams(
+            plan.groups,
+            plan,
+            body.observation_domain_id,
+            record_factory=record_factory,
+            export_time=int(time.time()),
+        )
+        meta = [
+            {
+                "ip_total_len": d.ip_total_len,
+                "ipfix_len": d.udp_payload_len,
+                "template_ids": list(d.template_ids),
+            }
+            for d in plan.datagrams
+        ]
+        items = sender.send_batch(
+            datagrams=datagrams,
+            src_ip=body.src_ip,
+            src_port=body.src_port,
+            observation_domain_id=body.observation_domain_id,
+            datagram_meta=meta,
+            note=(
+                f"整批 {len(plan.groups)} 组 / {plan.datagram_count} 报, "
+                f"min MTU={plan.required_mtu} <= 当前 {body.current_mtu}"
+            ),
+        )
+        await _flush()
+        return {
+            "action": "sent",
+            "sent": True,
+            "current_mtu": body.current_mtu,
+            **plan_view,
+            "sent_datagrams": [
+                {
+                    "index": idx,
+                    "ip_total_len": item["ip_total_len"],
+                    "ipfix_len": item["ipfix_len"],
+                    "template_ids": item["template_ids"],
+                    "bytes": item["bytes"],
+                }
+                for idx, item in enumerate(items)
+            ],
+        }
 
     # ------------------------------------------------------------------ #
     # 查询

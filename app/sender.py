@@ -137,6 +137,38 @@ class SampleSender:
             template_id,
         )
 
+    def send_batch(
+        self,
+        *,
+        datagrams: list[bytes],
+        src_ip: str,
+        src_port: int,
+        observation_domain_id: int,
+        datagram_meta: list[dict] | None = None,
+        note: str = "",
+    ) -> list[dict]:
+        """按规划好的装法发送多份 (可含多集合的) IPFIX 报文。
+
+        datagram_meta 与 datagrams 一一对应, 每项可带 ip_total_len /
+        template_ids 等规划信息, 原样并入留痕便于 /docs 核对。
+        """
+
+        items: list[dict] = []
+        for i, payload in enumerate(datagrams):
+            item = self._send(
+                payload,
+                src_ip,
+                src_port,
+                "batch",
+                note or f"批量报文 {i + 1}/{len(datagrams)}",
+                observation_domain_id,
+                0,
+            )
+            if datagram_meta:
+                item.update(datagram_meta[i])
+            items.append(item)
+        return items
+
     def resend(self, index: int) -> dict:
         """按发送留痕的下标原样重发 (字节不变, 接收端应判重不累加)。"""
 

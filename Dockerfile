@@ -16,7 +16,7 @@ ENV IPFIX_SPILL_DIR=/var/spill/ipfix \
     IPFIX_UDP_HOST=0.0.0.0 \
     IPFIX_UDP_PORT=4739
 
-EXPOSE 8000/udp 8000/tcp 4739/udp
+EXPOSE 8000/tcp 4739/udp
 
 HEALTHCHECK --interval=10s --timeout=3s --retries=5 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/status', timeout=2)" || exit 1

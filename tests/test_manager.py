@@ -48,12 +48,10 @@ async def test_template_late_pending_then_backfill_by_egress(manager):
     assert q["egress_bytes"] == {2: 1250, 3: 500}
     assert q["pending_datagrams"] == 0
     assert q["over_limit_drops"] == 0
-    # 补计时实际读取的原报文字节数 = 两份数据报整报长度
-    expected = (
-        len(_data([(1, 2, 1000), (1, 3, 500)]))
-        + len(_data([(1, 2, 250)]))
-    )
-    assert q["backfill_read_bytes"] == expected
+    # 补计时实际读取的字节数 = 两份暂存集合 (去掉共享 IPFIX 头 16B)
+    d1_set = len(_data([(1, 2, 1000), (1, 3, 500)])) - ipfix.HEADER_LEN
+    d2_set = len(_data([(1, 2, 250)])) - ipfix.HEADER_LEN
+    assert q["backfill_read_bytes"] == d1_set + d2_set
     # 补计完成后待确认预算归零
     assert manager.budget.current_bytes == 0
 
@@ -86,7 +84,8 @@ async def test_resend_identical_datagram_is_idempotent(manager):
 
 
 async def test_over_limit_drops_only_current_and_marks_incomplete(manager):
-    await manager.set_limit(64)  # 极小预算: 一份数据报 (36 字节) 都放不下第二份
+    # 单集合暂存口径: 一份单记录数据集合占 4(集合头)+16(记录)=20 字节
+    await manager.set_limit(24)  # 放得下第一份 (20), 放不下第二份
     first = _data([(1, 2, 1000)])
     second = _data([(1, 3, 2000)])
     r1 = await _send(manager, first)
@@ -120,9 +119,11 @@ async def test_four_thousand_records_fit_128kib_and_backfill(manager):
     await _send(manager, _template("A"))
     q = await _query(manager)
     assert q["egress_bytes"] == {2: 4000 * 10}
-    assert q["backfill_read_bytes"] == len(raw)
-    # 峰值含正文 + 暂算 (4000 条工作记录 + 1 个出口槽)
-    assert manager.budget.peak_bytes >= len(raw) + 4000 * 16 + 32
+    # 补计读取的是暂存集合 (整报 64020 - IPFIX 头 16 = 64004)
+    assert q["backfill_read_bytes"] == len(raw) - ipfix.HEADER_LEN
+    # 峰值含集合正文 + 暂算 (4000 条工作记录 + 1 个出口槽)
+    set_charge = len(raw) - ipfix.HEADER_LEN
+    assert manager.budget.peak_bytes >= set_charge + 4000 * 16 + 32
     assert manager.budget.peak_bytes <= 128 * 1024
     assert manager.budget.current_bytes == 0
 

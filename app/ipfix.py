@@ -1,7 +1,8 @@
 """IPFIX v10 编解码。
 
 约束 (按题目):
-  * 每份 UDP 报文只携带一个集合 (一个模板集合或一个数据集合)。
+  * 一份 UDP 报文可携带一个或多个集合 (模板集合/数据集合可混载),
+    同时兼容早期"每报只携带一个集合"的报文。
   * 两种模板仅交换 ingress/egress 字段顺序, 均为 4 字节, 末尾流量字节数为 8 字节:
         模板 A: ingressInterface(10,4) -> egressInterface(14,4) -> octetDeltaCount(2,8)
         模板 B: egressInterface(14,4) -> ingressInterface(10,4) -> octetDeltaCount(2,8)
@@ -11,7 +12,7 @@
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 IPFIX_VERSION = 10
 HEADER_LEN = 16
@@ -66,12 +67,32 @@ class DataRecord:
 
 
 @dataclass(frozen=True)
+class ParsedSet:
+    """报文中的一个集合 (解析后的结构信息, 正文仍从原报文按偏移切片)。"""
+
+    offset: int           # 集合头在报文中的起始偏移
+    set_id: int           # 模板集合为 2, 数据集合为模板号
+    kind: str             # "template" / "data"
+    set_len: int          # 集合在线总长度 (含 4 字节集合头)
+    template: Template | None = None
+
+    @property
+    def payload_offset(self) -> int:
+        return self.offset + SET_HEADER_LEN
+
+    @property
+    def payload_len(self) -> int:
+        return self.set_len - SET_HEADER_LEN
+
+
+@dataclass(frozen=True)
 class ParsedMessage:
-    kind: str  # "template" / "data"
+    kind: str  # "template" / "data" / "multi"
     observation_domain_id: int
-    template_id: int
+    template_id: int = 0
     template: Template | None = None
     records: tuple[DataRecord, ...] = ()
+    sets: tuple[ParsedSet, ...] = field(default_factory=tuple)
 
 
 # --------------------------------------------------------------------------- #
@@ -91,36 +112,23 @@ def _message_header(length: int, export_time: int, sequence: int, domain_id: int
     return struct.pack("!HHIII", IPFIX_VERSION, length, export_time, sequence, domain_id)
 
 
-def encode_template(
-    variant: str,
-    observation_domain_id: int,
-    *,
-    template_id: int = DEFAULT_TEMPLATE_ID,
-    export_time: int = 0,
-    sequence: int = 0,
-) -> bytes:
-    """编码一份只含一个模板集合 (一个模板记录) 的 IPFIX 报文。"""
+def encode_template_set(variant: str, template_id: int = DEFAULT_TEMPLATE_ID) -> bytes:
+    """编码一个完整的模板集合字节 (含 4 字节集合头, 一个模板记录)。"""
 
     template = build_template(variant, template_id)
     record = struct.pack("!HH", template.template_id, len(template.fields))
     for ie_id, ie_len in template.fields:
         record += struct.pack("!HH", ie_id, ie_len)
     set_len = SET_HEADER_LEN + len(record)
-    set_body = struct.pack("!HH", TEMPLATE_SET_ID, set_len) + record
-    msg_len = HEADER_LEN + len(set_body)
-    return _message_header(msg_len, export_time, sequence, observation_domain_id) + set_body
+    return struct.pack("!HH", TEMPLATE_SET_ID, set_len) + record
 
 
-def encode_data(
+def encode_data_set(
     records: list[DataRecord] | list[tuple[int, int, int]],
     variant: str,
-    observation_domain_id: int,
-    *,
     template_id: int = DEFAULT_TEMPLATE_ID,
-    export_time: int = 0,
-    sequence: int = 0,
 ) -> bytes:
-    """编码一份只含一个数据集合的 IPFIX 报文。
+    """编码一个完整的数据集合字节 (含 4 字节集合头)。
 
     records 元素按 (ingress, egress, octets) 给出, 编码顺序由模板变体决定。
     """
@@ -145,12 +153,63 @@ def encode_data(
         body.extend(wire)
 
     set_len = SET_HEADER_LEN + len(body)
-    prefix = struct.pack("!HH", template_id, set_len)
-    msg_len = HEADER_LEN + set_len
+    return struct.pack("!HH", template_id, set_len) + bytes(body)
+
+
+def encode_message(
+    sets: list[bytes] | tuple[bytes, ...],
+    observation_domain_id: int,
+    *,
+    export_time: int = 0,
+    sequence: int = 0,
+) -> bytes:
+    """把一个或多个已编码集合封装成一份完整 IPFIX 报文。"""
+
+    if not sets:
+        raise IpfixError("报文至少需要一个集合")
+    body = b"".join(sets)
+    msg_len = HEADER_LEN + len(body)
+    if msg_len > 0xFFFF:
+        raise IpfixError(f"IPFIX 报文总长 {msg_len} 超过 16 位长度字段上限 65535")
     return (
-        _message_header(msg_len, export_time, sequence, observation_domain_id)
-        + prefix
-        + bytes(body)
+        _message_header(msg_len, export_time, sequence, observation_domain_id) + body
+    )
+
+
+def encode_template(
+    variant: str,
+    observation_domain_id: int,
+    *,
+    template_id: int = DEFAULT_TEMPLATE_ID,
+    export_time: int = 0,
+    sequence: int = 0,
+) -> bytes:
+    """编码一份只含一个模板集合 (一个模板记录) 的 IPFIX 报文。"""
+
+    return encode_message(
+        [encode_template_set(variant, template_id)],
+        observation_domain_id,
+        export_time=export_time,
+        sequence=sequence,
+    )
+
+
+def encode_data(
+    records: list[DataRecord] | list[tuple[int, int, int]],
+    variant: str,
+    observation_domain_id: int,
+    *,
+    template_id: int = DEFAULT_TEMPLATE_ID,
+    export_time: int = 0,
+    sequence: int = 0,
+) -> bytes:
+    """编码一份只含一个数据集合的 IPFIX 报文。"""
+
+    return encode_message(
+        [encode_data_set(records, variant, template_id)],
+        observation_domain_id,
+        export_time=export_time,
+        sequence=sequence,
     )
 
 
@@ -159,12 +218,17 @@ def encode_data(
 # --------------------------------------------------------------------------- #
 
 
-def _parse_template_record(payload: bytes, template_id: int) -> Template:
-    if len(payload) != 3 * FIELD_SPEC_LEN:
-        raise IpfixError("本演示模板固定含 3 个信息单元")
+def _parse_template_set(payload: bytes, offset: int, template_id: int) -> ParsedSet:
+    if len(payload) != TEMPLATE_RECORD_HEADER_LEN + 3 * FIELD_SPEC_LEN:
+        raise IpfixError("本演示模板集合固定含一个 3 字段模板记录")
+    _tid, field_count = struct.unpack_from("!HH", payload, 0)
+    if field_count != 3:
+        raise IpfixError("本演示模板固定含 3 个字段")
     fields: list[tuple[int, int]] = []
     for i in range(3):
-        ie_id, ie_len = struct.unpack_from("!HH", payload, i * FIELD_SPEC_LEN)
+        ie_id, ie_len = struct.unpack_from(
+            "!HH", payload, TEMPLATE_RECORD_HEADER_LEN + i * FIELD_SPEC_LEN
+        )
         fields.append((ie_id, ie_len))
     sig = tuple(fields)
     variant = next(
@@ -173,11 +237,18 @@ def _parse_template_record(payload: bytes, template_id: int) -> Template:
     )
     if variant is None:
         raise IpfixError(f"模板 {template_id} 字段顺序不符合 A/B 任一约定: {fields}")
-    return Template(template_id=template_id, variant=variant, fields=sig)
+    template = Template(template_id=template_id, variant=variant, fields=sig)
+    return ParsedSet(
+        offset=offset,
+        set_id=TEMPLATE_SET_ID,
+        kind="template",
+        set_len=SET_HEADER_LEN + len(payload),
+        template=template,
+    )
 
 
 def parse_message(data: bytes) -> ParsedMessage:
-    """解析一份符合本演示约定的 IPFIX 报文。"""
+    """解析一份 IPFIX 报文; 支持单集合与一报多集合, 任一集合非法即抛 IpfixError。"""
 
     if len(data) < HEADER_LEN:
         raise IpfixError("报文短于 IPFIX 头 (16 字节)")
@@ -188,44 +259,59 @@ def parse_message(data: bytes) -> ParsedMessage:
         raise IpfixError(f"不是 IPFIX v10 报文: version={version}")
     if msg_len != len(data):
         raise IpfixError(f"报文头长度 {msg_len} 与实际字节数 {len(data)} 不一致")
-    if len(data) < HEADER_LEN + SET_HEADER_LEN:
-        raise IpfixError("报文缺少集合头")
 
-    set_id, set_len = struct.unpack_from("!HH", data, HEADER_LEN)
-    if set_len != len(data) - HEADER_LEN:
-        raise IpfixError("集合长度与报文长度不一致 (每报只允许一个集合)")
-    set_payload = data[HEADER_LEN + SET_HEADER_LEN : HEADER_LEN + set_len]
+    sets: list[ParsedSet] = []
+    offset = HEADER_LEN
+    while offset < len(data):
+        if len(data) - offset < SET_HEADER_LEN:
+            raise IpfixError("集合头被截断")
+        set_id, set_len = struct.unpack_from("!HH", data, offset)
+        if set_len < SET_HEADER_LEN:
+            raise IpfixError(f"集合长度 {set_len} 短于集合头 (4 字节)")
+        end = offset + set_len
+        if end > len(data):
+            raise IpfixError("集合长度超出报文边界")
+        payload = data[offset + SET_HEADER_LEN : end]
 
-    if set_id == TEMPLATE_SET_ID:
-        if len(set_payload) < TEMPLATE_RECORD_HEADER_LEN:
-            raise IpfixError("模板集合内容过短")
-        template_id, field_count = struct.unpack_from("!HH", set_payload, 0)
-        if field_count != 3:
-            raise IpfixError("本演示模板固定含 3 个字段")
-        template = _parse_template_record(
-            set_payload[TEMPLATE_RECORD_HEADER_LEN:], template_id
-        )
-        if len(set_payload) != TEMPLATE_RECORD_HEADER_LEN + 3 * FIELD_SPEC_LEN:
-            raise IpfixError("每报只允许一个模板记录")
+        if set_id == TEMPLATE_SET_ID:
+            if len(payload) < TEMPLATE_RECORD_HEADER_LEN:
+                raise IpfixError("模板集合内容过短")
+            template_id, _field_count = struct.unpack_from("!HH", payload, 0)
+            sets.append(_parse_template_set(payload, offset, template_id))
+        else:
+            if set_id < 256:
+                raise IpfixError(
+                    f"数据集合的集合 ID 应为模板号 (>=256), 实际 {set_id}"
+                )
+            if len(payload) == 0 or len(payload) % RECORD_LEN != 0:
+                raise IpfixError(
+                    f"数据集合长度 {len(payload)} 不是记录长度 {RECORD_LEN} 的整数倍"
+                )
+            sets.append(
+                ParsedSet(
+                    offset=offset, set_id=set_id, kind="data", set_len=set_len
+                )
+            )
+        offset = end
+
+    if not sets:
+        raise IpfixError("报文不含任何集合")
+
+    if len(sets) == 1:
+        only = sets[0]
         return ParsedMessage(
-            kind="template",
+            kind=only.kind,
             observation_domain_id=domain_id,
-            template_id=template_id,
-            template=template,
-        )
-
-    # 数据集合: set_id 即模板号
-    if set_id < 256:
-        raise IpfixError(f"数据集合的集合 ID 应为模板号 (>=256), 实际 {set_id}")
-    if len(set_payload) == 0 or len(set_payload) % RECORD_LEN != 0:
-        raise IpfixError(
-            f"数据集合长度 {len(set_payload)} 不是记录长度 {RECORD_LEN} 的整数倍"
+            template_id=only.template.template_id
+            if only.kind == "template"
+            else only.set_id,
+            template=only.template,
+            sets=tuple(sets),
         )
     return ParsedMessage(
-        kind="data",
+        kind="multi",
         observation_domain_id=domain_id,
-        template_id=set_id,
-        records=(),  # 待模板到达后再按模板解析
+        sets=tuple(sets),
     )
 
 
@@ -249,9 +335,21 @@ def parse_records(raw_set_payload: bytes, template: Template) -> tuple[DataRecor
 
 
 def set_payload_of(data: bytes) -> bytes:
-    """取出数据集合的正文 (去掉 IPFIX 头与集合头), 供补计时原样读取。"""
+    """取出(单集合报文)数据集合的正文 (去掉 IPFIX 头与集合头), 供补计时原样读取。"""
 
     set_id, set_len = struct.unpack_from("!HH", data, HEADER_LEN)
     if set_id < 256:
         raise IpfixError("该报文不是数据集合")
     return data[HEADER_LEN + SET_HEADER_LEN : HEADER_LEN + set_len]
+
+
+def set_bytes_of(data: bytes, parsed_set: ParsedSet) -> bytes:
+    """按解析结果从原报文中切出完整集合字节 (含集合头)。"""
+
+    return data[parsed_set.offset : parsed_set.offset + parsed_set.set_len]
+
+
+def set_payload_bytes(data: bytes, parsed_set: ParsedSet) -> bytes:
+    """按解析结果从原报文中切出数据集合正文 (不含集合头)。"""
+
+    return data[parsed_set.payload_offset : parsed_set.offset + parsed_set.set_len]

@@ -95,7 +95,7 @@ async def test_real_udp_pipeline(tmp_path, monkeypatch):
         )
         assert q["egress_bytes"] == {2: 300}
 
-        # HTTP 查询一致, 且补计读取字节数等于原数据报整报长度
+        # HTTP 查询一致, 且补计读取字节数等于暂存集合长度 (整报减去 IPFIX 头)
         resp = await client.post("/groups/query", json=endpoint)
         body = resp.json()
         assert body["egress_bytes"] == {"2": 300}
@@ -104,7 +104,7 @@ async def test_real_udp_pipeline(tmp_path, monkeypatch):
                 [ipfix.DataRecord(1, 2, 100), ipfix.DataRecord(3, 2, 200)],
                 "A", 42,
             )
-        )
+        ) - ipfix.HEADER_LEN
         assert body["backfill_read_bytes"] == expected_len
 
         # 原样重发 -> 判重
